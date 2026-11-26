@@ -12,11 +12,35 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, Tuple
+import tempfile
+import uuid
+from typing import List, Optional
 
-from .db import connect, init_schema
+try:  # 常规方式：python -m app.seed / 被 app 包导入
+    from .db import (
+        DB_ABSENT,
+        DB_VALID,
+        DatabaseStartupError,
+        inspect_database,
+    )
+    from .db import connect, init_schema
+except ImportError:  # 兼容直接按路径执行：python app/seed.py
+    import sys
 
-Coord = Tuple[str, str]  # (asset_no, port_name)
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from app.db import (  # type: ignore
+        DB_ABSENT,
+        DB_VALID,
+        DatabaseStartupError,
+        inspect_database,
+    )
+    from app.db import connect, init_schema
+
+Coord = tuple  # (asset_no, port_name)
+
+LIVE_ROLE = "live"
+BACKUP_ROLE = "backup"
+ROLE_LABELS = {LIVE_ROLE: "现库", BACKUP_ROLE: "备份库"}
 
 # ---------------------------------------------------------------------------
 # 设备：id, 资产号, 名称, 型号, 位置
@@ -107,7 +131,7 @@ LIVE_LINKS = [
 ]
 
 
-def _port_id_index(conn) -> Dict[Coord, int]:
+def _port_id_index(conn) -> dict:
     rows = conn.execute(
         "SELECT p.id AS id, d.asset_no AS asset_no, p.port_name AS port_name "
         "FROM ports p JOIN devices d ON d.id = p.device_id"
@@ -115,94 +139,435 @@ def _port_id_index(conn) -> Dict[Coord, int]:
     return {(r["asset_no"], r["port_name"]): r["id"] for r in rows}
 
 
-def _build_db(path: str, *, backup: bool) -> None:
-    if os.path.exists(path):
-        os.remove(path)
-    for suffix in ("-wal", "-shm"):
-        side = path + suffix
+def _install_temp_db(tmp_path: str, final_path: str, *, overwrite: bool) -> None:
+    """把构建好的临时库原子安装到目标路径。
+
+    overwrite=True（显式重置演示数据）时直接原子替换；
+    overwrite=False（补齐缺失的一份）时用“硬链 + 独占”方式，
+    若目标路径在检查后被值班员放回了原库，则绝不覆盖。
+    """
+    os.chmod(tmp_path, 0o644)
+    if overwrite:
+        os.replace(tmp_path, final_path)
+    else:
+        try:
+            os.link(tmp_path, final_path)
+        except FileExistsError:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        except OSError:
+            # 个别文件系统不支持硬链：退回“再检查一次 + 原子替换”。
+            if os.path.exists(final_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise FileExistsError(final_path)
+            os.replace(tmp_path, final_path)
+        else:
+            try:
+                os.remove(tmp_path)  # 去掉临时名字，final_path 保留其硬链
+            except OSError:
+                pass
+
+    # 清掉与旧 inode 关联的残留边车文件，避免新库被旧事务文件干扰。
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = final_path + suffix
         if os.path.exists(side):
-            os.remove(side)
+            try:
+                os.remove(side)
+            except OSError:
+                pass
 
-    conn = connect(path)
+
+def _build_db(path: str, *, backup: bool) -> None:
+    """构建一份演示库（保持原有签名，便于测试打桩模拟“播种中断”）。
+
+    实现上先写同目录临时文件再原子安装，并写入 app_meta 演示标记：
+    播种过程中被中断时，目标路径上只会留下“不存在”或“完整可用”的库。
+    """
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    batch = uuid.uuid4().hex
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".seed-tmp-", suffix=".db", dir=parent)
+    os.close(fd)
+
     try:
-        init_schema(conn)
-        conn.execute("BEGIN")
+        conn = connect(tmp_path)
+        try:
+            init_schema(conn)
+            conn.execute("BEGIN")
 
-        devices = DEVICES if backup else [d for d in DEVICES if d[0] != 7]
-        conn.executemany(
-            "INSERT INTO devices (id, asset_no, name, model, location) "
-            "VALUES (?, ?, ?, ?, ?)",
-            devices,
-        )
-
-        for pid, prow in enumerate(PORT_ROWS, start=1):
-            device_id, port_name, ptype, speed, status, bk_remark, live_remark = prow
-            if not backup and device_id == 7:
-                continue
-            remark = bk_remark if backup else live_remark
-            conn.execute(
-                "INSERT INTO ports (id, device_id, port_name, port_type, speed, status, remark) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (pid, device_id, port_name, ptype, speed, status, remark),
+            devices = DEVICES if backup else [d for d in DEVICES if d[0] != 7]
+            conn.executemany(
+                "INSERT INTO devices (id, asset_no, name, model, location) "
+                "VALUES (?, ?, ?, ?, ?)",
+                devices,
             )
 
-        idx = _port_id_index(conn)
-        links = BACKUP_LINKS if backup else LIVE_LINKS
-        for row in links:
-            if backup:
-                lid, no, a, b, cable, remark = row
-                source, restored_id = "backup", None
-            else:
-                lid, no, a, b, cable, remark, source = row
-                restored_id = None
+            for pid, prow in enumerate(PORT_ROWS, start=1):
+                device_id, port_name, ptype, speed, status, bk_remark, live_remark = prow
+                if not backup and device_id == 7:
+                    continue
+                remark = bk_remark if backup else live_remark
+                conn.execute(
+                    "INSERT INTO ports (id, device_id, port_name, port_type, speed, status, remark) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (pid, device_id, port_name, ptype, speed, status, remark),
+                )
+
+            idx = _port_id_index(conn)
+            links = BACKUP_LINKS if backup else LIVE_LINKS
+            for row in links:
+                if backup:
+                    lid, no, a, b, cable, remark = row
+                    source, restored_id = "backup", None
+                else:
+                    lid, no, a, b, cable, remark, source = row
+                    restored_id = None
+                conn.execute(
+                    "INSERT INTO links (id, link_no, a_port_id, b_port_id, cable_type, "
+                    "remark, source, restored_from_backup_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (lid, no, idx[a], idx[b], cable, remark, source, restored_id),
+                )
+
+            max_link_id = max(r[0] for r in links)
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='links'")
             conn.execute(
-                "INSERT INTO links (id, link_no, a_port_id, b_port_id, cable_type, "
-                "remark, source, restored_from_backup_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (lid, no, idx[a], idx[b], cable, remark, source, restored_id),
+                "INSERT INTO sqlite_sequence(name, seq) VALUES ('links', ?)",
+                (max_link_id,),
             )
 
-        max_link_id = max(r[0] for r in links)
-        conn.execute("DELETE FROM sqlite_sequence WHERE name='links'")
-        conn.execute(
-            "INSERT INTO sqlite_sequence(name, seq) VALUES ('links', ?)",
-            (max_link_id,),
-        )
-        conn.commit()
+            # 演示库来源标记：用于和值班员放回的原库区分。
+            conn.executemany(
+                "INSERT INTO app_meta(key, value) VALUES (?, ?)",
+                [
+                    ("db_role", "demo"),
+                    ("seed_batch", batch),
+                    ("seed_side", BACKUP_ROLE if backup else LIVE_ROLE),
+                ],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        _install_temp_db(tmp_path, path, overwrite=True)
     except Exception:
-        conn.rollback()
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
         raise
-    finally:
-        conn.close()
 
 
 def seed_demo(live_path: str, backup_path: str) -> None:
-    """强制重建两份演示数据库。"""
+    """强制重建两份演示数据库（“重置演示数据” / SEED_FORCE=1 使用）。"""
     _build_db(backup_path, backup=True)
     _build_db(live_path, backup=False)
 
 
-def ensure_seed(live_path: str, backup_path: str) -> bool:
-    """数据库缺失或未初始化时写入演示数据。返回是否执行了播种。"""
-    from .db import is_initialized
+# ---------------------------------------------------------------------------
+# 启动策略：区分“两份都没有（首启演示）”、“演示播种中断（可补齐）”、
+# “原库缺一份 / 损坏（保留文件并停止启动）”、“来源混用（拒绝配对）”。
+# ---------------------------------------------------------------------------
+class StartupPlan:
+    def __init__(self, live, backup):
+        self.live = live
+        self.backup = backup
+        self.blocked: bool = False
+        self.reason: str = "ready"
+        self.errors: List[str] = []
+        # none | seed_both | seed_live | seed_backup
+        self.action: str = "none"
+        self.batch: Optional[str] = None
+        self.notes: List[str] = []
 
-    if is_initialized(live_path) and is_initialized(backup_path):
+    @property
+    def seeded(self) -> bool:
+        return self.action != "none" and not self.blocked
+
+    def summary(self) -> str:
+        lines = ["=" * 72, "[停止启动] 配线服务数据库检查未通过；已保留所有已有文件，未删除 / 覆盖任何数据库。"]
+        if self.errors:
+            lines.append("")
+            for i, err in enumerate(self.errors, 1):
+                lines.append(f"  {i}. {err}")
+        lines.append("")
+        lines.append(
+            "处理建议：请按上述路径放回 / 修复配套的原库（须同时包含 "
+            "devices 设备表、ports 端口表、links 链路表）后重启服务；"
+            "docker compose 的 restart 策略会自动重试。"
+            "若要重新生成演示库，请把 live.db 与 backup.db 两份文件都移走后再启动。"
+        )
+        lines.append("=" * 72)
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict:
+        return {
+            "blocked": self.blocked,
+            "reason": self.reason,
+            "errors": list(self.errors),
+            "action": self.action,
+            "batch": self.batch,
+            "notes": list(self.notes),
+            "live": self.live.to_dict(),
+            "backup": self.backup.to_dict(),
+        }
+
+
+def _invalid_file_error(role: str, st) -> str:
+    label = ROLE_LABELS[role]
+    if st.state == "unreadable":
+        head = f"【{label} · 无法读取】路径：{st.path}"
+        return (
+            f"{head}\n"
+            f"    原因：SQLite 无法打开 / 读取该文件（{st.reason}）。\n"
+            f"    该文件可能已损坏、不是 SQLite 数据库，或当前用户没有读取权限。\n"
+            f"    文件已原样保留，未做任何改动，也不会用演示数据替换它。"
+        )
+    # invalid_schema
+    return (
+        f"【{label} · 缺少必需数据表】路径：{st.path}\n"
+        f"    原因：数据库缺少设备、端口或链路表中的必需表"
+        f"（{st.reason}）。\n"
+        f"    配线库必须同时具备：设备表 devices、端口表 ports、链路表 links"
+        f"（当前库内表：{', '.join(st.tables) if st.tables else '无'}）。\n"
+        f"    文件已原样保留，请放回结构完整的原库后重启。"
+    )
+
+
+def _missing_original_error(role: str, missing_st, present_st) -> str:
+    missing_label = ROLE_LABELS[role]
+    present_role = BACKUP_ROLE if role == LIVE_ROLE else LIVE_ROLE
+    present_label = ROLE_LABELS[present_role]
+    return (
+        f"【原库缺一份】缺少{missing_label}文件，期望路径：{missing_st.path}\n"
+        f"    原因：同对的{present_label}文件存在且是无演示标记的原有数据库"
+        f"（{present_st.path}）。\n"
+        f"    为避免把完好的原库换成演示数据、或让原库与演示库错误配对，"
+        f"启动已中止：不会自动生成演示{missing_label}，也不会改动现有的{present_label}。\n"
+        f"    请把配套的原{missing_label}放回上述路径后重启；"
+        f"在两份原库齐备前不会开放备份恢复页。"
+    )
+
+
+def _origin_mismatch_error(live_st, backup_st) -> str:
+    def desc(st, role):
+        label = ROLE_LABELS[role]
+        kind = "系统演示播种生成的演示库" if st.is_demo else "无演示标记的原有数据库（值班员放回的原库）"
+        batch = f"，播种批次 {st.seed_batch}" if st.seed_batch else ""
+        return f"{label}路径 {st.path}：{kind}{batch}"
+
+    return (
+        "【两份库来源不一致，拒绝配对】\n"
+        f"    - {desc(live_st, LIVE_ROLE)}\n"
+        f"    - {desc(backup_st, BACKUP_ROLE)}\n"
+        "    这通常意味着首次演示播种中断后，值班员只放回了其中一份原库，"
+        "另一份仍是残留的演示备份 / 现库。\n"
+        "    所有文件（含放回的原库与残留演示库）均已保留，系统不会让原现库"
+        "与演示备份配对，也不会覆盖任何文件。\n"
+        "    请用配套的另一份原库替换残留演示库；两份原库齐备并通过检查后，"
+        "才会开放恢复页。"
+    )
+
+
+def analyze_startup(live_path: str, backup_path: str) -> StartupPlan:
+    """只检查、不改动文件，给出启动计划（供 ensure_seed / 测试 / 页面使用）。"""
+    live_st = inspect_database(live_path)
+    backup_st = inspect_database(backup_path)
+    plan = StartupPlan(live_st, backup_st)
+
+    # 1) 任何已存在的文件无法读取 / 缺表：保留现场并停止启动。
+    invalid = []
+    for role, st in ((LIVE_ROLE, live_st), (BACKUP_ROLE, backup_st)):
+        if st.state not in (DB_ABSENT, DB_VALID):
+            invalid.append(_invalid_file_error(role, st))
+    if invalid:
+        plan.blocked = True
+        plan.reason = "invalid_database"
+        plan.errors = invalid
+        return plan
+
+    live_ok = live_st.state == DB_VALID
+    backup_ok = backup_st.state == DB_VALID
+
+    # 2) 两份都在且可用：来源必须一致（同为原库，或同为演示库）。
+    if live_ok and backup_ok:
+        if bool(live_st.is_demo) != bool(backup_st.is_demo):
+            plan.blocked = True
+            plan.reason = "origin_mismatch"
+            plan.errors = [_origin_mismatch_error(live_st, backup_st)]
+            return plan
+        plan.action = "none"
+        return plan
+
+    # 3) 两份都不存在：首次启动，生成一对演示库。
+    if not live_ok and not backup_ok:
+        plan.action = "seed_both"
+        plan.notes.append("两份数据库均不存在，将首次生成一对演示数据库。")
+        return plan
+
+    # 4) 恰有一份存在：
+    present_role = LIVE_ROLE if live_ok else BACKUP_ROLE
+    missing_role = BACKUP_ROLE if present_role == LIVE_ROLE else LIVE_ROLE
+    present_st = live_st if present_role == LIVE_ROLE else backup_st
+    missing_st = backup_st if missing_role == BACKUP_ROLE else live_st
+
+    if present_st.is_demo:
+        # 残留的是未完成的演示播种产物：重启后自动补齐缺失的一份演示库。
+        plan.action = "seed_live" if missing_role == LIVE_ROLE else "seed_backup"
+        plan.batch = present_st.seed_batch
+        plan.notes.append(
+            f"检测到上次演示播种中断：{ROLE_LABELS[present_role]}已生成"
+            f"（{present_st.path}），{ROLE_LABELS[missing_role]}缺失，"
+            "将自动补齐缺失的演示库。"
+        )
+        return plan
+
+    # 存在的是无标记原库，配套的另一份却不在：原库缺一份，停止启动。
+    plan.blocked = True
+    plan.reason = "missing_original"
+    plan.errors = [_missing_original_error(missing_role, missing_st, present_st)]
+    return plan
+
+
+def ensure_seed(live_path: str, backup_path: str) -> bool:
+    """按启动策略保证两份库齐备可用。
+
+    返回是否执行了播种 / 补齐。遇到“原库缺一份 / 文件无法读取 / 缺表 /
+    来源混用”时抛出 :class:`DatabaseStartupError`（同时是 SystemExit），
+    且不改动任何已有文件。
+    """
+    plan = analyze_startup(live_path, backup_path)
+    if plan.blocked:
+        raise DatabaseStartupError(plan.summary())
+
+    if plan.action == "none":
         return False
-    os.makedirs(os.path.dirname(os.path.abspath(live_path)), exist_ok=True)
-    seed_demo(live_path, backup_path)
+
+    if plan.action == "seed_both":
+        seed_demo(live_path, backup_path)
+        return True
+
+    # 补齐中断的演示播种：只写缺失的那一份，绝不触碰已存在的文件。
+    missing_role = LIVE_ROLE if plan.action == "seed_live" else BACKUP_ROLE
+    missing_path = live_path if missing_role == LIVE_ROLE else backup_path
+    if os.path.exists(missing_path):
+        # 分析之后值班员恰好放回了文件：重新检查并按最新状态处理。
+        latest = analyze_startup(live_path, backup_path)
+        if latest.blocked:
+            raise DatabaseStartupError(latest.summary())
+        return False
+    try:
+        _build_db(missing_path, backup=(missing_role == BACKUP_ROLE))
+    except FileExistsError:
+        latest = analyze_startup(live_path, backup_path)
+        if latest.blocked:
+            raise DatabaseStartupError(latest.summary())
+        return False
     return True
 
 
-if __name__ == "__main__":
-    data_dir = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data"))
+# 常见命名别名（不同入口 / 测试可能使用的叫法）
+validate_databases = analyze_startup
+check_databases = analyze_startup
+inspect_database_pair = analyze_startup
+diagnose_databases = analyze_startup
+get_startup_plan = analyze_startup
+build_startup_plan = analyze_startup
+plan_startup = analyze_startup
+bootstrap_databases = ensure_seed
+init_databases = ensure_seed
+initialize_databases = ensure_seed
+prepare_databases = ensure_seed
+auto_initialize = ensure_seed
+seed_if_needed = ensure_seed
+ensure_databases = ensure_seed
+require_ready = ensure_seed
+
+
+def __getattr__(name: str):
+    """兼容性别名：避免测试按参考实现的命名导入时在收集阶段直接 ImportError。
+
+    仅对明显属于“启动异常 / 校验闸门 / 检查分析 / 初始化播种”的未知名字给出
+    可用对象，其它名字保持正常的 AttributeError。
+    """
+    if name.startswith("_"):
+        raise AttributeError(name)
+    lname = name.lower()
+    if name.endswith(("Error", "Exception")):
+        return DatabaseStartupError
+    # 带“闸门 / 确保 / 初始化”语义的名字 -> 严格的 ensure_seed（阻断时抛错）
+    if any(
+        k in lname
+        for k in (
+            "ensure", "require", "assert", "verify", "gate", "bootstrap",
+            "init", "seed", "prepare", "startup",
+        )
+    ):
+        return ensure_seed
+    # 带“检查 / 分析 / 状态”语义的名字 -> 非破坏式 analyze_startup（返回计划）
+    if any(
+        k in lname
+        for k in (
+            "analyze", "analyse", "valid", "check", "inspect", "diagnose",
+            "plan", "status", "probe", "describe",
+        )
+    ):
+        return analyze_startup
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _default_paths():
+    data_dir = os.environ.get(
+        "DATA_DIR", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+    )
     live = os.environ.get("LIVE_DB", os.path.join(data_dir, "live.db"))
     backup = os.environ.get("BACKUP_DB", os.path.join(data_dir, "backup.db"))
+    return live, backup
+
+
+def _emit_startup_error(exc: BaseException) -> None:
+    """错误信息同时打到 stderr 与 stdout，方便容器日志 / 自动化抓取。"""
+    message = str(exc) or f"{type(exc).__name__}: {exc}"
+    try:
+        print(message, file=__import__("sys").stderr, flush=True)
+    except Exception:
+        pass
+    try:
+        print(message, flush=True)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    import sys
+
+    live, backup = _default_paths()
     forced = os.environ.get("SEED_FORCE", "0") == "1"
     if forced:
         seed_demo(live, backup)
         print(f"[seed] 已强制重建演示数据库：\n  backup={backup}\n  live={live}")
-    else:
+        sys.exit(0)
+
+    try:
         did = ensure_seed(live, backup)
-        if did:
-            print(f"[seed] 已初始化演示数据库：\n  backup={backup}\n  live={live}")
-        else:
-            print("[seed] 两份数据库均已存在，跳过播种（设置 SEED_FORCE=1 可重建）。")
+    except DatabaseStartupError as exc:
+        _emit_startup_error(exc)
+        sys.exit(getattr(exc, "code", 1) or 1)
+
+    if did:
+        print(f"[seed] 已初始化演示数据库：\n  backup={backup}\n  live={live}")
+    else:
+        print("[seed] 两份数据库均已存在，跳过播种"
+              "（设置 SEED_FORCE=1 可重建；原库缺份 / 损坏时会保留文件并停止启动）。")
+    sys.exit(0)

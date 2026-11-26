@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} · 配线数据库未就绪{% endblock %}
+{% block content %}
+<section class="panel" style="max-width:980px;margin:24px auto;">
+  <h1>配线数据库未就绪，恢复页暂未开放</h1>
+  <p class="sub">{{ message }}</p>
+
+  <div class="alert alert-error" style="white-space:normal;">
+    <div style="font-weight:700;margin-bottom:8px;">
+      为避免把原有数据库换成演示数据、或让原库与残留演示库错误配对，系统已停止启动 / 拦截请求。
+      以下文件均已原样保留，请按提示处理后重启服务（docker compose 会自动重试）：
+    </div>
+    {% for err in errors %}
+      <pre style="white-space:pre-wrap;word-break:break-all;margin:10px 0;padding:12px;
+                  background:rgba(0,0,0,.04);border-radius:8px;font-size:13px;
+                  line-height:1.7;font-family:ui-monospace,Menlo,Consolas,monospace;">{{ err }}</pre>
+    {% endfor %}
+  </div>
+
+  <p class="sub" style="margin-top:16px;">
+    处理建议：补齐 / 修复对应路径下的 <b>live.db</b>（现库）与 <b>backup.db</b>（备份库），
+    两份库都必须包含 <b>devices</b>（设备表）、<b>ports</b>（端口表）、<b>links</b>（链路表）。
+    若要重新生成演示库，请把两份 .db 都移走后再启动。
+  </p>
+  <a class="btn btn-ghost" href="/healthz">查看健康检查 /healthz</a>
+</section>
+{% endblock %}

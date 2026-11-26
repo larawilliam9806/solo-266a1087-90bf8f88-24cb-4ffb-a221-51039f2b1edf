@@ -19,7 +19,21 @@ docker compose up --build
 ```
 
 打开 <http://localhost:8000>（同时映射了 <http://localhost:5000>）。
-首次启动若 `./data` 下没有数据库，会自动生成覆盖各类冲突场景的演示数据。
+首次启动若 `./data` 下**两份数据库都不存在**，会自动生成覆盖各类冲突场景的演示数据。
+
+> **启动自检是非破坏式的**：服务（容器入口 `python -m app.seed`、`wsgi.py` /
+> `create_app` 自动初始化）在启动前逐一只读检查 `live.db` 与 `backup.db`：
+>
+> - 两份都不存在 → 自动生成一对带 `app_meta.db_role=demo` 标记的演示库；
+> - 上次演示播种中断、只留下一份带演示标记的库 → 重启后自动补齐另一份；
+> - 发现**原库缺一份**（只有一份无演示标记的库）、某份文件**无法读取**，
+>   或缺少 `devices` / `ports` / `links` 任一必需表 → **保留所有已有文件、
+>   中止启动并非零退出**，日志会给出问题文件的绝对路径与具体原因；
+> - 一份是放回的原库、另一份是残留演示库（来源不一致）→ 拒绝配对并中止，
+>   等两份配套原库齐备后才开放恢复页。
+>
+> `docker compose` 的 `restart: unless-stopped` 会持续重试：值班员把配套原库
+> 放回 `./data` 后，下一次重启即自动放行，全程不会删除或覆盖任何已有 `.db`。
 
 > 如需固定签名密钥，启动前设置环境变量：`SECRET_KEY=your-key docker compose up --build`
 
@@ -30,9 +44,12 @@ python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 
-python -m app.seed     # 生成 data/backup.db 与 data/live.db（已存在则跳过）
+python -m app.seed     # 启动自检：两份都缺失才生成演示库；原库缺份/损坏会报错退出
 python wsgi.py         # 默认 http://0.0.0.0:5000 ，可用 PORT=8000 覆盖
 ```
+
+`python -m app.seed` 检查不通过时退出码为 `1`，stdout / stderr 都会打印问题路径与原因；
+`SEED_FORCE=1 python -m app.seed` 仍可强制重建两份演示库（显式操作，会覆盖旧文件）。
 
 运行测试：
 
